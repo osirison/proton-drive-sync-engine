@@ -95,8 +95,11 @@ cmd_status() {
   step "What starts at login"
   note "engine starts at login:          $(yes_no engine_enabled)"
   note "engine starts before login:      $(yes_no linger_enabled)   (linger)"
-  note "keyring unlocks at login:        $(yes_no keyring_pam_module_present)   (pam_gnome_keyring.so)"
-  note "desktop app starts at login:     $(yes_no app_autostarts)"
+  note "keyring PAM unlock module found: $(yes_no keyring_pam_module_present)   (pam_gnome_keyring.so)"
+  note "desktop app autostart entry:     $(yes_no app_autostarts)   ($(app_autostart_path))"
+  if ! app_autostarts; then
+    note "  none of this project's installers create a desktop app autostart entry"
+  fi
   if ! keyring_pam_module_present; then
     note ""
     note "pam_gnome_keyring.so was not found. On a GNOME-keyring desktop the distro package (Fedora:"

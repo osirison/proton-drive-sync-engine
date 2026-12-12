@@ -933,8 +933,9 @@ fn start_at_login_status_reports_no_for_everything_missing() {
         for expected in [
             "engine starts at login:          no",
             "engine starts before login:      no",
-            "keyring unlocks at login:        no",
-            "desktop app starts at login:     no",
+            "keyring PAM unlock module found: no",
+            "desktop app autostart entry:     no",
+            "none of this project's installers create a desktop app autostart entry",
             "gnome-keyring-pam",
         ] {
             assert!(
@@ -968,8 +969,9 @@ fn start_at_login_status_reports_yes_for_everything_present() {
     for expected in [
         "engine starts at login:          yes",
         "engine starts before login:      yes",
-        "keyring unlocks at login:        yes",
-        "desktop app starts at login:     yes",
+        "keyring PAM unlock module found: yes",
+        "desktop app autostart entry:     yes",
+        "autostart/app.protondrivesync.engine.desktop)",
     ] {
         assert!(
             run.stdout.contains(expected),
@@ -977,6 +979,11 @@ fn start_at_login_status_reports_yes_for_everything_present() {
             run.stdout
         );
     }
+    assert!(
+        !run.stdout.contains("installers create"),
+        "no hint when the entry is there: {}",
+        run.stdout
+    );
     assert!(
         !run.stdout.contains("gnome-keyring-pam"),
         "no hint when the module is there: {}",
@@ -7668,7 +7675,15 @@ fn every_release_script_starts_with_set_euo_pipefail() {
 
 #[test]
 fn the_sandbox_replaces_every_tool_a_publish_script_could_reach_the_host_with() {
-    for tool in ["gh", "copr-cli", "ssh", "docker", "secret-tool", "curl"] {
+    for tool in [
+        "gh",
+        "copr-cli",
+        "ssh",
+        "docker",
+        "secret-tool",
+        "curl",
+        "busctl",
+    ] {
         assert!(
             common::STUBBED_TOOLS.contains(&tool),
             "{tool} is not a refusing stub"

@@ -1462,6 +1462,9 @@ pub struct Daemon<C: ProtonClient = ProtonDriveClient> {
     /// When the next keyring probe is due: armed while degraded (some pair streams and there is no
     /// event source), `None` otherwise.
     keyring_probe_deadline: Option<Instant>,
+    /// Whether the one info line saying the probe cannot ask has been logged. Set on the first
+    /// [`KeyringState::Unavailable`] answer and never cleared, so the line appears once per process.
+    keyring_probe_unavailable_logged: bool,
     /// Bumped each time a pass reacquires [`Self::event_source`]. Every *other* pair's stored cursor
     /// is as stale as the reacquiring pair's — the degraded snapshots never advanced it — so each
     /// pair compares its `PairRuntime::seen_event_source_generation` against this at its next pass
@@ -3202,6 +3205,7 @@ impl<C: ProtonClient> Daemon<C> {
             event_source_factory: event_source_factory(events_wanted, open_session),
             keyring_probe: default_keyring_probe(events_wanted),
             keyring_probe_deadline: None,
+            keyring_probe_unavailable_logged: false,
             event_source_generation: 0,
             session_declined: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
@@ -4266,7 +4270,16 @@ impl<C: ProtonClient> Daemon<C> {
             return;
         }
         self.keyring_probe_deadline = Some(now + KEYRING_PROBE_INTERVAL);
-        if (self.keyring_probe)() != KeyringState::Unlocked {
+        let state = (self.keyring_probe)();
+        if state == KeyringState::Unavailable && !self.keyring_probe_unavailable_logged {
+            self.keyring_probe_unavailable_logged = true;
+            info!(
+                "cannot ask the Secret Service whether the keyring is unlocked (busctl or the \
+                 session bus is unavailable); an unlock is noticed at each folder's own scan \
+                 interval instead"
+            );
+        }
+        if state != KeyringState::Unlocked {
             return;
         }
         let Some(source) = (self.event_source_factory)() else {
@@ -4429,6 +4442,7 @@ impl<C: ProtonClient> Daemon<C> {
             any_pair_streams: _,
             keyring_probe: _,
             keyring_probe_deadline: _,
+            keyring_probe_unavailable_logged: _,
             _global_lock_guard: _,
         } = self;
         let PairSlot::Ready(runtime) = &mut pairs[pair] else {
@@ -29697,6 +29711,54 @@ mod tests {
         assert_eq!(daemon.event_source_generation, 1, "reacquired once");
         assert!(daemon.event_source.is_some());
         assert_eq!(script.probes(), 1, "and never asked again");
+    }
+
+    #[test]
+    fn a_probe_that_cannot_ask_is_reported_once_in_the_log() {
+        let directory = tempdir().expect("tempdir");
+        let mut configs = pair_configs(directory.path(), &["a"]);
+        configs[0].events_driven = true;
+        configs[0].scan_interval = Duration::from_secs(10 * 24 * 3600);
+        let mut daemon = multi_pair_daemon(configs, MultiRootClient::default(), None);
+        let script = KeyringScript::install(&mut daemon);
+        *script.state.lock().expect("probe state lock") = KeyringState::Unavailable;
+        let mut stepper = Stepper::new(&mut daemon);
+        assert_eq!(stepper.step(&mut daemon), Step::Idle);
+        let lines = capture_log("info", || {
+            for _ in 0..4 {
+                stepper.clock.advance(Duration::from_secs(31));
+                assert_eq!(stepper.step(&mut daemon), Step::Idle);
+            }
+        });
+        assert_eq!(script.probes(), 4, "the probe ran every time");
+        assert_eq!(
+            lines
+                .matches("cannot ask the Secret Service whether the keyring is unlocked")
+                .count(),
+            1,
+            "{lines}"
+        );
+    }
+
+    #[test]
+    fn a_locked_or_missing_entry_never_logs_that_the_probe_cannot_ask() {
+        let directory = tempdir().expect("tempdir");
+        let mut configs = pair_configs(directory.path(), &["a"]);
+        configs[0].events_driven = true;
+        configs[0].scan_interval = Duration::from_secs(10 * 24 * 3600);
+        let mut daemon = multi_pair_daemon(configs, MultiRootClient::default(), None);
+        let script = KeyringScript::install(&mut daemon);
+        let mut stepper = Stepper::new(&mut daemon);
+        assert_eq!(stepper.step(&mut daemon), Step::Idle);
+        let lines = capture_log("info", || {
+            for state in [KeyringState::Locked, KeyringState::Missing] {
+                *script.state.lock().expect("probe state lock") = state;
+                stepper.clock.advance(Duration::from_secs(31));
+                assert_eq!(stepper.step(&mut daemon), Step::Idle);
+            }
+        });
+        assert_eq!(script.probes(), 2);
+        assert!(!lines.contains("cannot ask the Secret Service"), "{lines}");
     }
 
     #[test]
