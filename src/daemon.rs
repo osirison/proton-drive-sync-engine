@@ -42,7 +42,7 @@ use chrono::{Local, TimeZone};
 
 use crate::reconstruct::{ListingBehind, Reconstruction, RemoteChangeResolver, reconstruct_remote};
 use crate::schedule::FullScanSchedule;
-use crate::session::{CliKeyringSession, CurlHttpTransport};
+use crate::session::{CliKeyringSession, CurlHttpTransport, KeyringState, probe_keyring_state};
 use crate::sync::{
     ConflictNaming, DeleteDirection, DryRunReport, PlanSummary, PlannedAction, SyncAction,
     TransferDirection, UnsyncableItem, UnsyncableOrigin, UnsyncableReason,
@@ -102,6 +102,11 @@ const STARTUP_CHECK_JOIN_BOUND: Duration = Duration::from_secs(2);
 /// `events_full_scan_every`, the across-restart `warm_start_full_walk_every`, and the degraded
 /// session above. A warm start instead replays the cursor and scans the local tree only.
 const EVENTS_POLL_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How often a degraded daemon (an events-driven pair, no event source) asks the Secret Service,
+/// without prompting, whether the CLI's sign-in has become readable. See
+/// [`Daemon::keyring_probe`].
+const KEYRING_PROBE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Dedicated `tracing` target for the per-file upload/download log lines, so operators can filter
 /// or silence the (potentially high-volume, filename-bearing) transfer trace independently of the
@@ -639,6 +644,10 @@ struct PairPass<'a, C: ProtonClient> {
 
 /// Rebuilds the event session on demand (see [`Daemon::event_source_factory`]).
 type EventSourceFactory = Box<dyn FnMut() -> Option<Box<dyn EventSource>> + Send>;
+
+/// Asks, without ever prompting, whether the CLI's sign-in entry is readable (see
+/// [`Daemon::keyring_probe`]).
+type KeyringProbe = Box<dyn FnMut() -> KeyringState + Send>;
 
 /// One configured folder pair, as the daemon holds it (#102 phase 4, maintainer decision M1).
 ///
@@ -1441,6 +1450,18 @@ pub struct Daemon<C: ProtonClient = ProtonDriveClient> {
     /// tests can inject a fake that flips from `None` to `Some`. Built from whether **any** pair is
     /// events-driven: one capturing the first pair's flag never streams for the others.
     event_source_factory: EventSourceFactory,
+    /// Whether the CLI's sign-in entry is readable **without a prompt** (the Secret Service's
+    /// `SearchItems`: it lists the entry as unlocked or locked and never asks the desktop to
+    /// unlock anything, which a `secret-tool lookup` does). Asked every [`KEYRING_PROBE_INTERVAL`]
+    /// while the daemon is degraded, on the daemon's own timer ([`Self::keyring_probe_deadline`]),
+    /// so a keyring that unlocks at login is noticed within that interval instead of at a pair's
+    /// own `scan_interval`. Injectable like [`Self::event_source_factory`]; in a test build the
+    /// default answers [`KeyringState::Unavailable`] without spawning anything, so no test reaches
+    /// a real bus.
+    keyring_probe: KeyringProbe,
+    /// When the next keyring probe is due: armed while degraded (some pair streams and there is no
+    /// event source), `None` otherwise.
+    keyring_probe_deadline: Option<Instant>,
     /// Bumped each time a pass reacquires [`Self::event_source`]. Every *other* pair's stored cursor
     /// is as stale as the reacquiring pair's — the degraded snapshots never advanced it — so each
     /// pair compares its `PairRuntime::seen_event_source_generation` against this at its next pass
@@ -3179,6 +3200,8 @@ impl<C: ProtonClient> Daemon<C> {
             events_poll_interval: EVENTS_POLL_INTERVAL,
             event_source,
             event_source_factory: event_source_factory(events_wanted, open_session),
+            keyring_probe: default_keyring_probe(events_wanted),
+            keyring_probe_deadline: None,
             event_source_generation: 0,
             session_declined: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
@@ -3311,7 +3334,7 @@ impl<C: ProtonClient> Daemon<C> {
             // B: wait for an input or the next deadline. Rebuilt every iteration, which is safe
             // only because the deadline is ABSOLUTE: a relative `sleep(d)` rebuilt here would be
             // pushed back by every wake, and a busy watcher would postpone a sweep for ever (#193).
-            let wake = tokio::time::Instant::from_std(self.schedule.next_wake());
+            let wake = tokio::time::Instant::from_std(self.next_wake());
             tokio::select! {
                 biased;
                 // The flag is already set by whoever notified; step A reads it.
@@ -3450,6 +3473,9 @@ impl<C: ProtonClient> Daemon<C> {
             if self.cancel_flag.load(Ordering::SeqCst) {
                 return Step::Stop;
             }
+            // Between jobs, so never during a pass; an unlock it finds makes every pair due now,
+            // and the pop below takes them.
+            self.probe_keyring_if_due(clock());
             let Some(job) = self.schedule.pop(clock()) else {
                 return Step::Idle;
             };
@@ -3614,6 +3640,9 @@ impl<C: ProtonClient> Daemon<C> {
         if self.event_source_generation != generation {
             self.retune_after_session_change(clock());
         }
+        // A pass that left the daemon degraded arms the probe; one that reacquired the session
+        // disarms it.
+        self.arm_keyring_probe(clock());
     }
 
     /// Tries to make an unavailable pair ready (ADR 0005 §6.3): the same preparation boot does, with
@@ -4204,6 +4233,53 @@ impl<C: ProtonClient> Daemon<C> {
         for pair in 0..self.pairs.len() {
             self.arm_sweep(pair, now);
         }
+        self.arm_keyring_probe(now);
+    }
+
+    /// Whether the daemon is degraded in the way the keyring probe watches for: some pair streams
+    /// and there is no event source.
+    fn keyring_probe_wanted(&self) -> bool {
+        self.any_pair_streams && self.event_source.is_none()
+    }
+
+    /// Arms the probe deadline at `now` + [`KEYRING_PROBE_INTERVAL`] while degraded and none is
+    /// armed (an armed one is kept, so a run of short passes cannot push the probe back for ever),
+    /// and disarms it when the daemon is not degraded.
+    fn arm_keyring_probe(&mut self, now: Instant) {
+        if !self.keyring_probe_wanted() {
+            self.keyring_probe_deadline = None;
+        } else if self.keyring_probe_deadline.is_none() {
+            self.keyring_probe_deadline = Some(now + KEYRING_PROBE_INTERVAL);
+        }
+    }
+
+    /// The keyring probe, when due. Runs between jobs (from [`Self::step_blocking`]), never during a
+    /// pass, and never causes a pass by itself: only an unlock it finds does, through the same
+    /// reacquire a pass makes, followed by a run of **every** pair now (the passes of a pair that
+    /// does not stream failed on the same sign-in, so they are not left to wait out their own
+    /// interval either). Anything but a session that opens re-arms the probe silently.
+    fn probe_keyring_if_due(&mut self, now: Instant) {
+        let Some(deadline) = self.keyring_probe_deadline else {
+            return;
+        };
+        if now < deadline {
+            return;
+        }
+        self.keyring_probe_deadline = Some(now + KEYRING_PROBE_INTERVAL);
+        if (self.keyring_probe)() != KeyringState::Unlocked {
+            return;
+        }
+        let Some(source) = (self.event_source_factory)() else {
+            return;
+        };
+        info!("the desktop keyring is unlocked; syncing every folder now");
+        self.event_source = Some(source);
+        self.event_source_generation += 1;
+        self.keyring_probe_deadline = None;
+        self.retune_after_session_change(now);
+        for pair in 0..self.pairs.len() {
+            self.schedule.tighten(pair, now);
+        }
     }
 
     /// The pair's timer cadence: the fast event poll while its events are live, its own
@@ -4216,6 +4292,14 @@ impl<C: ProtonClient> Daemon<C> {
             self.event_source.is_some(),
             self.events_poll_interval,
         )
+    }
+
+    /// When the run loop next wakes on its own: the earlier of the next pair deadline and the
+    /// keyring probe's.
+    fn next_wake(&self) -> Instant {
+        let wake = self.schedule.next_wake();
+        self.keyring_probe_deadline
+            .map_or(wake, |deadline| deadline.min(wake))
     }
 
     /// The session came back during the job just run: every pair's cadence follows
@@ -4343,6 +4427,8 @@ impl<C: ProtonClient> Daemon<C> {
             shutdown_notify: _,
             environment: _,
             any_pair_streams: _,
+            keyring_probe: _,
+            keyring_probe_deadline: _,
             _global_lock_guard: _,
         } = self;
         let PairSlot::Ready(runtime) = &mut pairs[pair] else {
@@ -11618,6 +11704,16 @@ fn event_source_factory(
     open_session: fn() -> Option<Box<dyn EventSource>>,
 ) -> EventSourceFactory {
     Box::new(move || if events_wanted { open_session() } else { None })
+}
+
+/// The default [`Daemon::keyring_probe`]: the real, non-prompting `busctl` probe, and only when some
+/// pair streams. A test build never gets the real one (see the agent note on the event factory).
+fn default_keyring_probe(events_wanted: bool) -> KeyringProbe {
+    if events_wanted && !cfg!(test) {
+        Box::new(probe_keyring_state)
+    } else {
+        Box::new(|| KeyringState::Unavailable)
+    }
 }
 
 /// Result of an attempted incremental (event-driven) reconcile pass.
@@ -29372,6 +29468,261 @@ mod tests {
             client.walks().len(),
             2,
             "and only one: its next pass streams"
+        );
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // The keyring probe: a degraded daemon notices an unlock on its own timer, without a prompt.
+    // ---------------------------------------------------------------------------------------
+
+    /// The test's handles on a scripted keyring: what the probe answers, whether the factory can
+    /// now build a session, and how often the probe was asked.
+    struct KeyringScript {
+        state: Arc<Mutex<KeyringState>>,
+        unlocked: Arc<AtomicBool>,
+        probes: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl KeyringScript {
+        /// Pins the factory and the probe on `daemon`: both start locked.
+        fn install(daemon: &mut Daemon<MultiRootClient>) -> Self {
+            let script = Self {
+                state: Arc::new(Mutex::new(KeyringState::Locked)),
+                unlocked: Arc::new(AtomicBool::new(false)),
+                probes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            };
+            let unlocked = Arc::clone(&script.unlocked);
+            daemon.event_source_factory = Box::new(move || {
+                unlocked
+                    .load(Ordering::SeqCst)
+                    .then(|| Box::new(FakeEventSource::new("cursor-0")) as Box<dyn EventSource>)
+            });
+            let state = Arc::clone(&script.state);
+            let probes = Arc::clone(&script.probes);
+            daemon.keyring_probe = Box::new(move || {
+                probes.fetch_add(1, Ordering::SeqCst);
+                *state.lock().expect("probe state lock")
+            });
+            script
+        }
+
+        /// The desktop unlocks the keyring: the probe says so and the factory now builds a session.
+        fn unlock(&self) {
+            *self.state.lock().expect("probe state lock") = KeyringState::Unlocked;
+            self.unlocked.store(true, Ordering::SeqCst);
+        }
+
+        fn probes(&self) -> usize {
+            self.probes.load(Ordering::SeqCst)
+        }
+    }
+
+    fn passes_of(daemon: &Daemon<MultiRootClient>, pair: usize) -> u64 {
+        daemon.shared.pairs[pair]
+            .reconcile_seq
+            .load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn a_keyring_that_unlocks_after_boot_is_noticed_within_one_probe_interval() {
+        // The reported case: the keyring is locked at boot, every first pass fails, and the pair's
+        // own `scan_interval` is ten days. Without a probe the daemon would notice the unlock at
+        // that interval; with it, within 30 s.
+        let directory = tempdir().expect("tempdir");
+        let mut configs = pair_configs(directory.path(), &["a"]);
+        configs[0].events_driven = true;
+        configs[0].scan_interval = Duration::from_secs(10 * 24 * 3600);
+        let mut daemon = multi_pair_daemon(configs, MultiRootClient::default(), None);
+        let script = KeyringScript::install(&mut daemon);
+        let mut stepper = Stepper::new(&mut daemon);
+        assert_eq!(stepper.step(&mut daemon), Step::Idle);
+        assert_eq!(passes_of(&daemon, 0), 1, "boot: the first pass");
+
+        // Locked for a while: probes happen, passes do not.
+        stepper.clock.advance(Duration::from_secs(40));
+        assert_eq!(stepper.step(&mut daemon), Step::Idle);
+        assert_eq!(passes_of(&daemon, 0), 1, "a probe never causes a pass");
+
+        // The desktop unlocks the keyring at T.
+        script.unlock();
+        let unlocked_at = stepper.clock.now();
+        let mut waited = Duration::ZERO;
+        while passes_of(&daemon, 0) == 1 && waited < Duration::from_secs(60) {
+            stepper.clock.advance(Duration::from_secs(5));
+            waited += Duration::from_secs(5);
+            assert_eq!(stepper.step(&mut daemon), Step::Idle);
+        }
+        assert_eq!(passes_of(&daemon, 0), 2, "the pair ran after the unlock");
+        assert!(
+            stepper.clock.now() - unlocked_at <= Duration::from_secs(30),
+            "the pair ran {waited:?} after the unlock; the probe interval is 30 s"
+        );
+        assert!(daemon.event_source.is_some());
+        assert_eq!(daemon.event_source_generation, 1);
+        assert_eq!(
+            daemon.keyring_probe_deadline, None,
+            "disarmed once signed in"
+        );
+    }
+
+    #[test]
+    fn while_locked_the_probe_runs_at_most_once_per_interval_and_starts_no_pass() {
+        let directory = tempdir().expect("tempdir");
+        let mut configs = pair_configs(directory.path(), &["a"]);
+        configs[0].events_driven = true;
+        configs[0].scan_interval = Duration::from_secs(10 * 24 * 3600);
+        let mut daemon = multi_pair_daemon(configs, MultiRootClient::default(), None);
+        let script = KeyringScript::install(&mut daemon);
+        let mut stepper = Stepper::new(&mut daemon);
+        assert_eq!(stepper.step(&mut daemon), Step::Idle);
+        for _ in 0..100 {
+            stepper.clock.advance(Duration::from_secs(1));
+            assert_eq!(stepper.step(&mut daemon), Step::Idle);
+        }
+        assert_eq!(script.probes(), 3, "at 30 s, 60 s and 90 s of 100 s");
+        assert_eq!(passes_of(&daemon, 0), 1, "no probe starts a pass or a walk");
+        assert!(daemon.event_source.is_none());
+        assert_eq!(daemon.event_source_generation, 0);
+    }
+
+    #[test]
+    fn an_unlocked_entry_the_factory_cannot_open_is_retried_quietly_and_starts_no_pass() {
+        let directory = tempdir().expect("tempdir");
+        let mut configs = pair_configs(directory.path(), &["a"]);
+        configs[0].events_driven = true;
+        configs[0].scan_interval = Duration::from_secs(10 * 24 * 3600);
+        let mut daemon = multi_pair_daemon(configs, MultiRootClient::default(), None);
+        let script = KeyringScript::install(&mut daemon);
+        *script.state.lock().expect("probe state lock") = KeyringState::Unlocked;
+        let mut stepper = Stepper::new(&mut daemon);
+        assert_eq!(stepper.step(&mut daemon), Step::Idle);
+        for _ in 0..70 {
+            stepper.clock.advance(Duration::from_secs(1));
+            assert_eq!(stepper.step(&mut daemon), Step::Idle);
+        }
+        assert_eq!(script.probes(), 2, "re-armed after each failed reacquire");
+        assert_eq!(passes_of(&daemon, 0), 1);
+        assert_eq!(daemon.event_source_generation, 0);
+        assert!(daemon.keyring_probe_deadline.is_some());
+    }
+
+    #[test]
+    fn the_probe_never_runs_while_an_event_source_exists() {
+        let directory = tempdir().expect("tempdir");
+        let mut configs = pair_configs(directory.path(), &["a"]);
+        configs[0].events_driven = true;
+        let source: Box<dyn EventSource> = Box::new(FakeEventSource::new("cursor-0"));
+        let mut daemon = multi_pair_daemon(configs, MultiRootClient::default(), Some(source));
+        let script = KeyringScript::install(&mut daemon);
+        let mut stepper = Stepper::new(&mut daemon);
+        assert_eq!(stepper.step(&mut daemon), Step::Idle);
+        for _ in 0..100 {
+            stepper.clock.advance(Duration::from_secs(1));
+            assert_eq!(stepper.step(&mut daemon), Step::Idle);
+        }
+        assert_eq!(script.probes(), 0);
+        assert_eq!(daemon.keyring_probe_deadline, None);
+    }
+
+    #[test]
+    fn an_events_off_config_never_probes_and_keeps_its_schedule() {
+        let directory = tempdir().expect("tempdir");
+        let mut configs = pair_configs(directory.path(), &["a", "b"]);
+        for config in &mut configs {
+            config.scan_interval = Duration::from_secs(3600);
+        }
+        let mut daemon = multi_pair_daemon(configs, MultiRootClient::default(), None);
+        let script = KeyringScript::install(&mut daemon);
+        let mut stepper = Stepper::new(&mut daemon);
+        assert_eq!(stepper.step(&mut daemon), Step::Idle);
+        let due = [daemon.schedule.next_due(0), daemon.schedule.next_due(1)];
+        let wake = daemon.next_wake();
+        for _ in 0..100 {
+            stepper.clock.advance(Duration::from_secs(1));
+            assert_eq!(stepper.step(&mut daemon), Step::Idle);
+        }
+        assert_eq!(script.probes(), 0);
+        assert_eq!(daemon.keyring_probe_deadline, None);
+        assert_eq!(
+            [daemon.schedule.next_due(0), daemon.schedule.next_due(1)],
+            due,
+            "the timers are exactly what the pairs' own cadence made them"
+        );
+        assert_eq!(daemon.next_wake(), wake, "and the loop sleeps until then");
+        assert_eq!((passes_of(&daemon, 0), passes_of(&daemon, 1)), (1, 1));
+    }
+
+    #[test]
+    fn the_loop_wakes_for_the_probe_when_it_is_earlier_than_any_pair() {
+        let directory = tempdir().expect("tempdir");
+        let mut configs = pair_configs(directory.path(), &["a"]);
+        configs[0].events_driven = true;
+        configs[0].scan_interval = Duration::from_secs(10 * 24 * 3600);
+        let mut daemon = multi_pair_daemon(configs, MultiRootClient::default(), None);
+        let _script = KeyringScript::install(&mut daemon);
+        let mut stepper = Stepper::new(&mut daemon);
+        assert_eq!(stepper.step(&mut daemon), Step::Idle);
+        assert_eq!(
+            daemon.next_wake(),
+            stepper.clock.now() + KEYRING_PROBE_INTERVAL,
+            "the probe, not the ten-day timer"
+        );
+    }
+
+    #[test]
+    fn an_unlock_runs_every_pair_once_at_once_whatever_its_own_interval() {
+        // Ten days, five minutes, and events off: all three failed on the same sign-in, so all
+        // three run right after the unlock, and the session is reacquired once.
+        let directory = tempdir().expect("tempdir");
+        let mut configs = pair_configs(directory.path(), &["a", "b", "c"]);
+        configs[0].events_driven = true;
+        configs[0].scan_interval = Duration::from_secs(10 * 24 * 3600);
+        configs[1].events_driven = true;
+        configs[1].scan_interval = Duration::from_secs(300);
+        configs[2].scan_interval = Duration::from_secs(3600);
+        let mut daemon = multi_pair_daemon(configs, MultiRootClient::default(), None);
+        let script = KeyringScript::install(&mut daemon);
+        let mut stepper = Stepper::new(&mut daemon);
+        assert_eq!(stepper.step(&mut daemon), Step::Idle);
+        for pair in 0..3 {
+            assert_eq!(passes_of(&daemon, pair), 1, "boot: pair {pair}");
+        }
+
+        script.unlock();
+        stepper.clock.advance(Duration::from_secs(31));
+        assert_eq!(stepper.step(&mut daemon), Step::Idle);
+        for pair in 0..3 {
+            assert_eq!(passes_of(&daemon, pair), 2, "after the unlock: pair {pair}");
+        }
+        assert_eq!(daemon.event_source_generation, 1, "reacquired once");
+        assert!(daemon.event_source.is_some());
+        assert_eq!(script.probes(), 1, "and never asked again");
+    }
+
+    #[test]
+    fn an_unlock_is_announced_once_in_the_log() {
+        let directory = tempdir().expect("tempdir");
+        let mut configs = pair_configs(directory.path(), &["a"]);
+        configs[0].events_driven = true;
+        configs[0].scan_interval = Duration::from_secs(10 * 24 * 3600);
+        let mut daemon = multi_pair_daemon(configs, MultiRootClient::default(), None);
+        let script = KeyringScript::install(&mut daemon);
+        let mut stepper = Stepper::new(&mut daemon);
+        assert_eq!(stepper.step(&mut daemon), Step::Idle);
+        let lines = capture_log("info", || {
+            // Locked probes say nothing.
+            stepper.clock.advance(Duration::from_secs(31));
+            assert_eq!(stepper.step(&mut daemon), Step::Idle);
+            stepper.clock.advance(Duration::from_secs(31));
+            assert_eq!(stepper.step(&mut daemon), Step::Idle);
+            script.unlock();
+            stepper.clock.advance(Duration::from_secs(31));
+            assert_eq!(stepper.step(&mut daemon), Step::Idle);
+        });
+        assert_eq!(
+            lines.matches("the desktop keyring is unlocked").count(),
+            1,
+            "{lines}"
         );
     }
 

@@ -810,6 +810,217 @@ fn sourcing_setup_runs_no_check_and_the_other_scripts_never_call_it() {
     }
 }
 
+// --- start-at-login.sh ------------------------------------------------------------------------
+//
+// Every run is in a scratch tree: `systemctl` is a stub that records its arguments and answers
+// `is-enabled` from a file, and the linger directory, the PAM directories and the config home are
+// all overridden to directories inside it. The real `systemctl` is never on `PATH`.
+
+struct LoginSandbox {
+    directory: tempfile::TempDir,
+}
+
+struct LoginRun {
+    status: Option<i32>,
+    stdout: String,
+    stderr: String,
+    systemctl_calls: Vec<String>,
+}
+
+impl LoginSandbox {
+    fn new() -> Self {
+        let directory = tempdir().expect("tempdir");
+        let root = directory.path();
+        for name in ["home", "xdg-config", "linger", "pam", "bin"] {
+            fs::create_dir(root.join(name)).expect("sandbox directory");
+        }
+        let stub = format!(
+            "#!/bin/sh\n\
+             echo \"$*\" >> '{calls}'\n\
+             case \"$*\" in\n\
+             \"--user is-enabled \"*) cat '{state}' 2>/dev/null || echo disabled; \
+             [ \"$(cat '{state}' 2>/dev/null)\" = enabled ] ;;\n\
+             *) exit 0 ;;\n\
+             esac\n",
+            calls = root.join("systemctl-calls").display(),
+            state = root.join("is-enabled").display(),
+        );
+        let path = root.join("bin").join("systemctl");
+        fs::write(&path, stub).expect("systemctl stub");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("stub mode");
+        Self { directory }
+    }
+
+    fn path(&self) -> &Path {
+        self.directory.path()
+    }
+
+    fn set_enabled(&self, enabled: bool) {
+        fs::write(
+            self.path().join("is-enabled"),
+            if enabled { "enabled" } else { "disabled" },
+        )
+        .expect("state file");
+    }
+
+    fn run(&self, arguments: &[&str]) -> LoginRun {
+        let root = self.path();
+        let mut command = common::sandboxed("bash", root);
+        command
+            .env_clear()
+            .env("HOME", root.join("home"))
+            .env("USER", "tester")
+            .env(
+                "PATH",
+                common::path_with_stubs(&format!("{}:/usr/bin:/bin", root.join("bin").display())),
+            )
+            .env("XDG_CONFIG_HOME", root.join("xdg-config"))
+            .env("PROTON_SYNC_LINGER_DIR", root.join("linger"))
+            .env("PROTON_SYNC_PAM_DIRS", root.join("pam"))
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("start-at-login.sh"))
+            .args(arguments);
+        let output = common::run_bounded(&mut command, common::RUN_BOUND);
+        LoginRun {
+            status: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            systemctl_calls: fs::read_to_string(root.join("systemctl-calls"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect(),
+        }
+    }
+}
+
+#[test]
+fn start_at_login_on_enables_the_user_unit_and_nothing_else() {
+    let sandbox = LoginSandbox::new();
+    let run = sandbox.run(&["on"]);
+    assert_eq!(run.status, Some(0), "{}{}", run.stdout, run.stderr);
+    assert_eq!(
+        run.systemctl_calls,
+        ["--user enable proton-syncd.service"],
+        "one call: enable the user unit (no --now, no sudo, no linger)"
+    );
+}
+
+#[test]
+fn start_at_login_off_disables_the_unit_and_says_how_to_stop_a_running_engine() {
+    let sandbox = LoginSandbox::new();
+    let run = sandbox.run(&["off"]);
+    assert_eq!(run.status, Some(0), "{}{}", run.stdout, run.stderr);
+    assert_eq!(
+        run.systemctl_calls,
+        ["--user disable proton-syncd.service"],
+        "disable only: nothing is stopped"
+    );
+    assert!(
+        run.stdout.contains("does not stop")
+            && run.stdout.contains("systemctl --user stop proton-syncd"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn start_at_login_status_reports_no_for_everything_missing() {
+    let sandbox = LoginSandbox::new();
+    sandbox.set_enabled(false);
+    for arguments in [&["status"][..], &[][..]] {
+        let run = sandbox.run(arguments);
+        assert_eq!(run.status, Some(0), "{}{}", run.stdout, run.stderr);
+        for expected in [
+            "engine starts at login:          no",
+            "engine starts before login:      no",
+            "keyring unlocks at login:        no",
+            "desktop app starts at login:     no",
+            "gnome-keyring-pam",
+        ] {
+            assert!(
+                run.stdout.contains(expected),
+                "{expected:?} in {}",
+                run.stdout
+            );
+        }
+    }
+    assert!(
+        sandbox
+            .run(&["status"])
+            .systemctl_calls
+            .iter()
+            .all(|call| call.starts_with("--user is-enabled")),
+        "status only asks; it never enables, disables or starts anything"
+    );
+}
+
+#[test]
+fn start_at_login_status_reports_yes_for_everything_present() {
+    let sandbox = LoginSandbox::new();
+    sandbox.set_enabled(true);
+    fs::write(sandbox.path().join("linger").join("tester"), "").expect("linger file");
+    fs::write(sandbox.path().join("pam").join("pam_gnome_keyring.so"), "").expect("pam module");
+    let autostart = sandbox.path().join("xdg-config").join("autostart");
+    fs::create_dir(&autostart).expect("autostart directory");
+    fs::write(autostart.join("app.protondrivesync.engine.desktop"), "").expect("autostart entry");
+    let run = sandbox.run(&["status"]);
+    assert_eq!(run.status, Some(0), "{}{}", run.stdout, run.stderr);
+    for expected in [
+        "engine starts at login:          yes",
+        "engine starts before login:      yes",
+        "keyring unlocks at login:        yes",
+        "desktop app starts at login:     yes",
+    ] {
+        assert!(
+            run.stdout.contains(expected),
+            "{expected:?} in {}",
+            run.stdout
+        );
+    }
+    assert!(
+        !run.stdout.contains("gnome-keyring-pam"),
+        "no hint when the module is there: {}",
+        run.stdout
+    );
+}
+
+#[test]
+fn start_at_login_refuses_a_bad_argument_with_the_usage() {
+    let sandbox = LoginSandbox::new();
+    for arguments in [&["sideways"][..], &["on", "off"][..], &["--now"][..]] {
+        let run = sandbox.run(arguments);
+        assert_ne!(run.status, Some(0), "{arguments:?}");
+        assert!(
+            run.stderr.contains("Usage:"),
+            "{arguments:?}: {}",
+            run.stderr
+        );
+        assert!(
+            run.systemctl_calls.is_empty(),
+            "{arguments:?} reached systemctl: {:?}",
+            run.systemctl_calls
+        );
+    }
+    let help = sandbox.run(&["--help"]);
+    assert_eq!(help.status, Some(0));
+    assert!(help.stdout.contains("Usage:"), "{}", help.stdout);
+}
+
+#[test]
+fn start_at_login_never_uses_sudo() {
+    let text = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("start-at-login.sh"))
+        .expect("read script");
+    let code: String = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !code.contains("sudo") && !code.contains("loginctl"),
+        "user level only"
+    );
+}
+
 // --- packaging/version.sh ---------------------------------------------------------------------
 //
 // `check` only reads files. `set` writes them, so it runs on a temporary copy of the files it

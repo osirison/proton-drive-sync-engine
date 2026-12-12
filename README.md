@@ -201,6 +201,24 @@ systemctl --user daemon-reload
 systemctl --user enable --now proton-syncd
 ```
 
+**Start at login.** `enable` makes the engine start by itself at every login; `setup.sh` already
+does it, so it is on by default. `start-at-login.sh` turns it on or off and reports what else
+affects it, at user level (no `sudo`):
+
+```bash
+./start-at-login.sh status   # default: starts at login? starts before login (linger)? keyring unlocked
+                             # at login (pam_gnome_keyring.so)? desktop app starts at login?
+./start-at-login.sh on       # systemctl --user enable proton-syncd.service
+./start-at-login.sh off      # systemctl --user disable proton-syncd.service (undo of `on`)
+```
+
+`off` does not stop an engine that is already running; stop it with
+`systemctl --user stop proton-syncd`. `status` only reports linger, the keyring's PAM module and
+the app's autostart entry; `on` and `off` never change them. If the engine starts before the
+desktop keyring is unlocked, it checks every 30 seconds (without opening a password box) and syncs
+every folder once it is — see
+[troubleshooting](https://osirison.github.io/proton-drive-sync-engine/reference/troubleshooting/#after-a-restart-the-engine-waits-for-the-keyring).
+
 **4b. …or just run the daemon in the foreground** (no systemd):
 
 ```bash

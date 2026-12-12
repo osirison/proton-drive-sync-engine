@@ -60,5 +60,10 @@ Existing precedents in `src/daemon.rs` (grep `event_source_factory = Box::new(||
 *wants* a source injects a fake one instead
 (`daemon.event_source_factory = Box::new(|| Some(Box::new(FakeEventSource::new("cursor-0"))));`).
 
+The keyring **probe** (`Daemon::keyring_probe`, a `busctl` call to the Secret Service) has the same
+shape but is safe by default: `default_keyring_probe` answers `Unavailable` without spawning anything
+in a test build, so a test never reaches a real bus. A test that wants the unlock path installs both
+a probe and a factory (`KeyringScript::install` in `src/daemon.rs`).
+
 Rule of thumb: **if a daemon test sets `events_driven = true`, the very next line decides what the
 event source is.** Leaving it to the default makes the test's meaning depend on the machine.

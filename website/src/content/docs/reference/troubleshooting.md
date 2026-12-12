@@ -192,11 +192,38 @@ Fixes:
 - The shipped unit already sets a `PATH` covering `~/.local/bin`, `~/.cargo/bin`, and `~/bin`, and
   is ordered `After=graphical-session.target`. If you hand-wrote your unit, re-copy the sample (or
   re-run `setup.sh`) and `systemctl --user daemon-reload`.
-- The keyring side self-heals: the daemon re-checks the keyring every pass and resumes
-  event-driven detection once it's unlocked — no restart needed. Make sure the keyring is actually
-  unlocked at login (auto-login without a password can leave it locked).
+- The keyring side self-heals: the daemon checks the keyring every 30 seconds and syncs every
+  folder as soon as it's unlocked — no restart needed (see
+  [After a restart the engine waits for the keyring](#after-a-restart-the-engine-waits-for-the-keyring)).
+  Make sure the keyring is actually unlocked at login (auto-login without a password can leave it
+  locked).
 - `proton-sync doctor` reports a missing `proton-drive`, a missing sign-in and a missing
   `secret-tool` or session bus; see [Dependency check](#dependency-check).
+
+## After a restart the engine waits for the keyring
+
+Symptom: after a restart or a login the engine says "You need to login first" (or the app shows
+a signed-out state) and nothing syncs for a while.
+
+The engine starts as soon as you log in, sometimes before the desktop keyring that holds your
+Proton sign-in has been unlocked. Until it is unlocked the engine cannot read the sign-in, so
+every folder's first pass fails. This is expected, and it fixes itself: while it waits, the
+engine checks **every 30 seconds** whether the keyring has been unlocked. The check **never
+opens a password box** — it only asks whether the entry is already readable. The moment it is,
+the engine syncs every folder at once, whatever each folder's own scan interval is. A folder
+with a long scan interval no longer waits that long.
+
+If an "unlock keyring" password box appears **after every login**, the keyring is not being
+unlocked when you log in. On a GNOME-keyring desktop, install the distribution's PAM module for
+it and make the keyring's password the same as your login password:
+
+- Fedora: `sudo dnf install gnome-keyring-pam` (to undo: `sudo dnf remove gnome-keyring-pam`).
+- Other distributions ship it as part of their `gnome-keyring` or `libpam-gnome-keyring` package.
+
+`./start-at-login.sh status` in the repository checkout reports whether that module is present,
+and whether the engine starts at login. See
+[start-at-login.sh](https://github.com/osirison/proton-drive-sync-engine/blob/main/start-at-login.sh)
+and the README's "Start at login" section.
 
 ## Event-driven passes are being skipped
 

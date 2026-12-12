@@ -43,6 +43,108 @@ pub(crate) fn keyring_lookup_args() -> [&'static str; 5] {
     ]
 }
 
+/// The arguments of `busctl` that ask the Secret Service whether the CLI's session entry exists
+/// and whether it can be read **without a prompt**: `SearchItems` with the same two attributes
+/// [`keyring_lookup_args`] uses. It answers two lists of item paths (unlocked, locked) and never a
+/// secret, and unlike a `secret-tool lookup` it never asks the desktop to unlock anything. Same
+/// coordinates as the lookup, spelled from the same constants.
+pub(crate) fn keyring_search_args() -> [&'static str; 15] {
+    [
+        "--user",
+        "--json=short",
+        "--timeout=2",
+        "--auto-start=no",
+        "call",
+        "org.freedesktop.secrets",
+        "/org/freedesktop/secrets",
+        "org.freedesktop.Secret.Service",
+        "SearchItems",
+        "a{ss}",
+        "2",
+        "service",
+        KEYRING_SERVICE,
+        "account",
+        KEYRING_ACCOUNT,
+    ]
+}
+
+/// What the Secret Service says about the CLI's session entry, without ever prompting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyringState {
+    /// The entry exists in an unlocked collection: a normal read succeeds without a prompt.
+    Unlocked,
+    /// The entry exists but only in a locked collection: a read would ask the desktop to unlock.
+    Locked,
+    /// The service answered and holds no such entry (the CLI is not signed in).
+    Missing,
+    /// No answer: no `busctl`, no session bus, no Secret Service, a timeout or unreadable output.
+    Unavailable,
+}
+
+/// How long the `busctl` child may run before it is killed. `--timeout=2` bounds the D-Bus call;
+/// this bounds the child itself, so the daemon's one loop can never hang on it.
+const KEYRING_PROBE_BUDGET: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// Reads `busctl`'s JSON answer to `SearchItems`: `{"type":"aoao","data":[[unlocked],[locked]]}`.
+/// Anything else is [`KeyringState::Unavailable`].
+pub(crate) fn parse_search_items(stdout: &str) -> KeyringState {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(stdout.trim()) else {
+        return KeyringState::Unavailable;
+    };
+    let Some([unlocked, locked]) = value
+        .get("data")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+    else {
+        return KeyringState::Unavailable;
+    };
+    let (Some(unlocked), Some(locked)) = (unlocked.as_array(), locked.as_array()) else {
+        return KeyringState::Unavailable;
+    };
+    if !unlocked.is_empty() {
+        KeyringState::Unlocked
+    } else if !locked.is_empty() {
+        KeyringState::Locked
+    } else {
+        KeyringState::Missing
+    }
+}
+
+/// The real probe: one bounded `busctl` child (no shell), its answer through
+/// [`parse_search_items`]. Every failure to ask is [`KeyringState::Unavailable`].
+pub(crate) fn probe_keyring_state() -> KeyringState {
+    use std::io::Read;
+    use wait_timeout::ChildExt;
+    let Ok(mut child) = Command::new("busctl")
+        .args(keyring_search_args())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return KeyringState::Unavailable;
+    };
+    match child.wait_timeout(KEYRING_PROBE_BUDGET) {
+        Ok(Some(status)) if status.success() => {
+            let mut stdout = String::new();
+            let read = child
+                .stdout
+                .take()
+                .map(|mut pipe| pipe.read_to_string(&mut stdout));
+            match read {
+                Some(Ok(_)) => parse_search_items(&stdout),
+                _ => KeyringState::Unavailable,
+            }
+        }
+        Ok(Some(_)) => KeyringState::Unavailable,
+        Ok(None) | Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            KeyringState::Unavailable
+        }
+    }
+}
+
 /// The subset of the CLI's session entry that authenticating an events request needs. The
 /// entry also holds key-unlock material (`userKeyPassword`/`cachePassword`); detection is
 /// auth-only, so those are intentionally ignored here.
@@ -315,6 +417,72 @@ impl HttpTransport for CurlHttpTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_item_in_an_unlocked_collection_is_unlocked() {
+        let answer =
+            r#"{"type":"aoao","data":[["/org/freedesktop/secrets/collection/login/1"],[]]}"#;
+        assert_eq!(parse_search_items(answer), KeyringState::Unlocked);
+        // Trailing newline, as busctl prints it.
+        assert_eq!(
+            parse_search_items(&format!("{answer}\n")),
+            KeyringState::Unlocked
+        );
+    }
+
+    #[test]
+    fn an_item_only_in_a_locked_collection_is_locked() {
+        let answer =
+            r#"{"type":"aoao","data":[[],["/org/freedesktop/secrets/collection/login/1"]]}"#;
+        assert_eq!(parse_search_items(answer), KeyringState::Locked);
+    }
+
+    #[test]
+    fn no_item_at_all_is_missing() {
+        assert_eq!(
+            parse_search_items(r#"{"type":"aoao","data":[[],[]]}"#),
+            KeyringState::Missing
+        );
+    }
+
+    #[test]
+    fn an_unlocked_item_wins_over_a_locked_one() {
+        let answer = r#"{"type":"aoao","data":[["/a/1"],["/b/2"]]}"#;
+        assert_eq!(parse_search_items(answer), KeyringState::Unlocked);
+    }
+
+    #[test]
+    fn anything_unreadable_is_unavailable() {
+        for garbage in [
+            "",
+            "\n",
+            "not json",
+            "{}",
+            r#"{"type":"aoao"}"#,
+            r#"{"type":"aoao","data":[]}"#,
+            r#"{"type":"aoao","data":[[]]}"#,
+            r#"{"type":"aoao","data":[[],[],[]]}"#,
+            r#"{"type":"aoao","data":"x"}"#,
+            r#"{"type":"aoao","data":[1,2]}"#,
+            r#"{"type":"aoao","data":[[],"x"]}"#,
+        ] {
+            assert_eq!(
+                parse_search_items(garbage),
+                KeyringState::Unavailable,
+                "{garbage:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_search_asks_for_the_same_entry_the_lookup_reads() {
+        let search = keyring_search_args();
+        let lookup = keyring_lookup_args();
+        // Both spell the pair of attributes from the same constants, in the same order.
+        assert_eq!(&search[11..], &lookup[1..]);
+        assert!(search.contains(&"SearchItems"));
+        assert!(search.contains(&"--auto-start=no"));
+    }
 
     #[test]
     fn parses_uid_and_access_token_from_the_session_secret() {
